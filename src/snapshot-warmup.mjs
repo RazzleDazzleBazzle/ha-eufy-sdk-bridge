@@ -56,7 +56,13 @@ export function createSnapshotWarmup(ctx) {
     try {
       const cam = (await eufy.getDevice(sn)).camera?.();
       if (!cam?.snapshotLive) return;
+      // Time and log every pull, not just failures: a live pull can light a camera's spotlight in the
+      // dark, and without a success line the log can't say whether one ran when a light misbehaved.
+      const startedAt = Date.now();
       const { jpeg, retained } = await cam.snapshotLive();
+      ctx.eventLog?.(
+        `snapshot warm-up: ${sn} live pull ${retained ? "retained" : "ok"} (${Date.now() - startedAt}ms, ${jpeg?.length ?? 0}B)`,
+      );
       if (jpeg?.length) {
         // A `retained` result is the SDK's OWN stale fallback, not a genuine live capture (confirmed on
         // real hardware, 2026-09-28: a "successful" retained result served a two-week-old frame).

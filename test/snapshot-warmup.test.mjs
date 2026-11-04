@@ -43,11 +43,12 @@ async function buildCtx({
   state.cameraTargets = devices.filter((d) => d.stream).map((d) => d.sn);
   const liveCalls = [];
   const liveAttempts = []; // [sn, ok, error] as reported to ctx.recordLiveAttempt
+  const logs = [];
   const ctx = {
     ...config,
     eventImageDir: tmpDir,
     state,
-    eventLog() {},
+    eventLog: (msg) => logs.push(msg),
     recordLiveAttempt: (sn, ok, error) => liveAttempts.push([sn, ok, error]),
     eufy: {
       getDevice: async (sn) => ({
@@ -63,7 +64,7 @@ async function buildCtx({
     },
   };
   Object.assign(ctx, createSnapshotWarmup(ctx));
-  return { ctx, state, liveCalls, liveAttempts, tmpDir };
+  return { ctx, state, liveCalls, liveAttempts, logs, tmpDir };
 }
 
 test("does nothing when the feature is off (no interval configured)", async () => {
@@ -164,6 +165,26 @@ test("reports a successful live pull to recordLiveAttempt", async () => {
   });
   await ctx.snapshotWarmupTick();
   assert.deepEqual(liveAttempts, [["CAM1", true, undefined]]);
+});
+
+test("logs a successful live pull, so the log shows when each camera was actually streamed", async () => {
+  const { ctx, logs } = await buildCtx({
+    devices: [CAM1],
+    overrides: { SNAPSHOT_WARM_INTERVAL_MIN: "30" },
+  });
+  await ctx.snapshotWarmupTick();
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /^snapshot warm-up: CAM1 live pull ok \(\d+ms, \d+B\)$/);
+});
+
+test("logs a retained result as retained, not as a genuine live pull", async () => {
+  const { ctx, logs } = await buildCtx({
+    devices: [CAM1],
+    overrides: { SNAPSHOT_WARM_INTERVAL_MIN: "30" },
+    snapshotLiveImpl: async () => ({ jpeg: jpeg("stale"), retained: true }),
+  });
+  await ctx.snapshotWarmupTick();
+  assert.match(logs[0], /^snapshot warm-up: CAM1 live pull retained /);
 });
 
 test("reports a failed live pull to recordLiveAttempt, with the error", async () => {
