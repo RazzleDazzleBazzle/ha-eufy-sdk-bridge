@@ -6,17 +6,44 @@
 // publishes continuously and flattens the battery even when nobody consumes it.
 
 export function createStreamIdle(ctx) {
-  const { cfg, eufy, SUSPEND_RELEASE_MS } = ctx;
+  const { cfg, eufy, SUSPEND_RELEASE_MS, STREAM_FAIL_BACKOFF_MAX_MS } = ctx;
   const { flags } = ctx.state;
-  const { lastDetect, activeStreams, idleSuspended, lastPullAttempt, rtspLastActive } = ctx.state;
+  const { lastDetect, activeStreams, idleSuspended, lastPullAttempt, rtspLastActive, streamBackoff } = ctx.state;
 
-  /** Record a detection and lift any idle-suspension so the stream may reopen on the next go2rtc pull. */
+  /** Record a detection and lift any idle-suspension or failure backoff so the stream may reopen on the next go2rtc pull. */
   function noteDetection(sn) {
     if (!sn) return;
     const now = Date.now();
     lastDetect.set(sn, now);
     rtspLastActive.set(sn, now); // a detection counts as activity for the battery rtspStream auto-off
     if (idleSuspended.delete(sn)) console.log(`[bridge] stream(${sn}) idle-suspension lifted by detection`);
+    streamBackoff.delete(sn); // it just reported in, so it's reachable — let the next pull try
+  }
+
+  /** How long (ms) /stream must still refuse to open this camera after repeated failures; 0 = go ahead. */
+  function streamBackoffMs(sn) {
+    // An elapsed window allows an attempt but keeps the streak, so another failure waits longer.
+    return Math.max(0, (streamBackoff.get(sn)?.until ?? 0) - Date.now());
+  }
+
+  /** An open failed. The first of a run is free (see config.mjs); from the second on, wait and double. */
+  function noteStreamFailure(sn) {
+    if (!sn || !cfg.streamFailBackoffMs) return;
+    const now = Date.now();
+    const prev = streamBackoff.get(sn);
+    // A run that went quiet for longer than the cap is over: don't punish a later, unrelated failure.
+    const streak = prev && now - prev.until <= STREAM_FAIL_BACKOFF_MAX_MS ? prev.streak + 1 : 1;
+    const wait = streak === 1 ? 0 : Math.min(cfg.streamFailBackoffMs * 2 ** (streak - 2), STREAM_FAIL_BACKOFF_MAX_MS);
+    streamBackoff.set(sn, { until: now + wait, streak });
+    console.log(
+      `[bridge] stream(${sn}) open failed (#${streak})` +
+        (wait ? ` — not waking the camera again for ${Math.round(wait / 1000)}s` : ""),
+    );
+  }
+
+  /** Real video arrived → the camera is reachable; forget earlier failures. */
+  function noteStreamOpened(sn) {
+    streamBackoff.delete(sn);
   }
 
   /**
@@ -84,5 +111,5 @@ export function createStreamIdle(ctx) {
     }
   }
 
-  return { noteDetection, streamIdleTick, rtspIdleSweep };
+  return { noteDetection, streamIdleTick, rtspIdleSweep, streamBackoffMs, noteStreamFailure, noteStreamOpened };
 }

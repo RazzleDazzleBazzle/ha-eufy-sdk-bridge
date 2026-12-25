@@ -60,6 +60,7 @@ export const DETECTION_EVENTS = new Set([
 
 export const PUSH_STALL_MS = 5 * 60_000; // push down (or never up) this long ⇒ events are dead ⇒ recover
 export const SUSPEND_RELEASE_MS = 30_000; // no /stream pull this long while suspended ⇒ nobody's watching
+export const STREAM_FAIL_BACKOFF_MAX_MS = 5 * 60_000; // cap on the doubling wait after repeated failed opens
 
 /**
  * Parse the environment into the config + derived constants. `dbg` is a no-op unless BRIDGE_DEBUG is on.
@@ -74,6 +75,10 @@ export function loadConfig(env = process.env) {
     host: env.BRIDGE_HOST || "0.0.0.0",
     port: Number(env.BRIDGE_PORT || 3000),
     session: env.EUFY_SESSION || "./data/.eufy-session.json",
+    // Device identity this bridge presents to eufy. Unset → the SDK derives a stable one from the account
+    // email, which is right for a single bridge. Two bridges on one account need a unique value each, or
+    // they displace each other's session and split push delivery.
+    openudid: env.BRIDGE_OPENUDID || undefined,
     go2rtcConfig: env.GO2RTC_CONFIG || "./go2rtc.yaml",
     // go2rtc's own REST API port — written into the generated go2rtc.yaml (see go2rtc-config.mjs)
     // AND used by go2rtc-recover.mjs to reset a stream stuck by go2rtc's own exec-producer race
@@ -91,6 +96,12 @@ export function loadConfig(env = process.env) {
     // continuously and drains, even when nobody consumes it. If a battery device has rtspStream=true and
     // has been idle this long, turn rtspStream OFF on the device. Default 5 min; 0 disables.
     rtspIdleOffMs: env.RTSP_IDLE_OFF_MS != null ? Number(env.RTSP_IDLE_OFF_MS) : 300_000,
+    // Battery-saver: go2rtc keeps retrying a camera that can't connect, and every retry wakes its radio.
+    // After a SECOND consecutive failed open, answer 503 for this long without touching the camera,
+    // doubling per further failure up to STREAM_FAIL_BACKOFF_MAX_MS. The first failure is free: one failed
+    // cold start is routine on a battery camera and HA's own retry usually succeeds. Cleared by the first
+    // video byte or a detection. Default 30s; 0 disables.
+    streamFailBackoffMs: env.STREAM_FAIL_BACKOFF_MS != null ? Number(env.STREAM_FAIL_BACKOFF_MS) : 30_000,
     // Event pre-warm: the SDK can speculatively open a camera's P2P session on a high-intent event
     // (doorbell/person/pet/package) so a following live view starts instantly. OFF by default here — it
     // holds a battery camera's radio open for ~28s per event. Set BRIDGE_PREWARM=1 to enable the SDK's
@@ -152,6 +163,8 @@ export function loadConfig(env = process.env) {
     go2rtcCopyAsyncDevices: snList(env.GO2RTC_COPY_ASYNC_DEVICES),
   };
 
+  cfg.pushSession = path.join(path.dirname(cfg.session), ".eufy-fcm.json"); // beside the session file
+
   const DEBUG = truthy(env.BRIDGE_DEBUG);
   const DEBUG_P2P = truthy(env.BRIDGE_DEBUG_P2P);
   const dbg = (...a) => {
@@ -180,5 +193,6 @@ export function loadConfig(env = process.env) {
     DETECTION_EVENTS,
     PUSH_STALL_MS,
     SUSPEND_RELEASE_MS,
+    STREAM_FAIL_BACKOFF_MAX_MS,
   };
 }

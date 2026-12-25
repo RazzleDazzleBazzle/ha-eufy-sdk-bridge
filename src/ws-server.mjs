@@ -4,16 +4,17 @@
 // through — returned so server.mjs can hang them on ctx for auth.mjs / boot.mjs / http-routes.mjs.
 import { WebSocketServer } from "ws";
 import { listLightEffects } from "@razzledazzlebazzle/eufy-sdk";
+import { redactSecrets } from "./redact.mjs";
 
 export function createWsServer(ctx, httpServer) {
   const { cfg, eufy, SCHEMA_VERSION, DEBUG, dbg } = ctx;
   const { flags, clients } = ctx.state;
 
   const send = (ws, obj) => {
-    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
+    if (ws.readyState === ws.OPEN) ws.send(redactSecrets(JSON.stringify(obj)));
   };
   const broadcast = (obj) => {
-    const s = JSON.stringify(obj);
+    const s = redactSecrets(JSON.stringify(obj));
     for (const ws of clients) if (ws.readyState === ws.OPEN) ws.send(s);
   };
 
@@ -181,7 +182,7 @@ export function createWsServer(ctx, httpServer) {
           return reply({}); // advisory; the media connection is the real signal
       }
     } catch (e) {
-      if (e?.name === "SessionExpiredError") ctx.maybeRecoverSession();
+      if (e?.name === "SessionExpiredError") ctx.maybeRecoverSession(e);
       return fail(e);
     }
   }

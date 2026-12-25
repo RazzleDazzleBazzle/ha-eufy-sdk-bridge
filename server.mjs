@@ -13,6 +13,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import { loadConfig } from "./src/config.mjs";
+import { installConsoleRedaction } from "./src/redact.mjs";
 import { createState } from "./src/state.mjs";
 import { createEufy } from "./src/client.mjs";
 import { createFaces } from "./src/faces.mjs";
@@ -26,8 +27,9 @@ import { createAuth } from "./src/auth.mjs";
 import { createBoot } from "./src/boot.mjs";
 import { createHttpHandler } from "./src/http-routes.mjs";
 import { createWsServer } from "./src/ws-server.mjs";
-import { streamClientFor, closeStreamClients } from "./streams.mjs";
+import { streamClientFor, dropStreamClient, closeStreamClients } from "./streams.mjs";
 
+installConsoleRedaction(); // before anything logs
 const config = loadConfig();
 const { cfg, DEBUG, DEBUG_P2P, EVENT_LOG, eventImageDir } = config;
 
@@ -46,7 +48,7 @@ if (!cfg.email || !cfg.password) {
 // ── assemble ctx ────────────────────────────────────────────────────────────────────────────────────
 const state = createState();
 const eufy = createEufy(config);
-const ctx = { ...config, eufy, state, streamClientFor };
+const ctx = { ...config, eufy, state, streamClientFor, dropStreamClient };
 
 // Assembled separately, and first: createSnapshotWarmup and createHttpHandler both destructure
 // ctx.recordLiveAttempt at FACTORY-call time (not lazily), so it must already be on ctx before either
@@ -72,14 +74,9 @@ const httpServer = http.createServer(createHttpHandler(ctx));
 Object.assign(ctx, createWsServer(ctx, httpServer)); // adds send / broadcast / handleMessage
 
 // ── SDK event wiring ──────────────────────────────────────────────────────────────────────────────────
-eufy.on("error", (e) => {
-  console.error(`[bridge] sdk error: ${e?.message ?? e}`);
-  // A kicked/invalid cloud token surfaces as SessionExpiredError (the SDK has already cleared the
-  // session) on the generic error bus. Match by name rather than `instanceof` so it still fires under a
-  // dual-package install where host and SDK hold different class objects. React immediately instead of
-  // waiting out the ~30-min poll-stall watchdog.
-  if (e?.name === "SessionExpiredError") ctx.maybeRecoverSession();
-});
+eufy.on("error", (e) => console.error(`[bridge] sdk error: ${e?.message ?? e}`));
+// A kicked/invalid cloud token: re-login at once instead of waiting out the ~30-min poll-stall watchdog.
+ctx.listenForSessionExpiry();
 // Push (FCM) liveness — the watchdog's poll heartbeat can't see a dead push channel (events ride push,
 // state rides poll), so track push connect/disconnect explicitly.
 eufy.on("pushConnect", () => {

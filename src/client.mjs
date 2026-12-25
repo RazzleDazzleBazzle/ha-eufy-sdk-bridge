@@ -1,7 +1,7 @@
 // Construct the one EufyMega SDK client the bridge logs in with. Kept tiny and dependency-light so the
 // heavier modules depend on the instance via `ctx.eufy`, not on how it was built. Event wiring that
 // needs other modules (error → session recovery, push liveness) lives in server.mjs, after ctx is whole.
-import { EufyMega, FileSessionStore, ConsoleLogger } from "@razzledazzlebazzle/eufy-sdk";
+import { EufyMega, FileSessionStore, FileFcmStore, ConsoleLogger } from "@razzledazzlebazzle/eufy-sdk";
 
 /** Build the SDK client from config. `logger` is attached only under BRIDGE_DEBUG_P2P (raw transport logs). */
 export function createEufy({ cfg, DEBUG_P2P }) {
@@ -10,6 +10,10 @@ export function createEufy({ cfg, DEBUG_P2P }) {
     password: cfg.password,
     countryCode: cfg.country,
     store: new FileSessionStore(cfg.session),
+    // Keep the FCM push registration on disk so a restart reconnects with the same token + seen ids. The
+    // SDK otherwise holds it in memory and registers a new one on every boot.
+    pushStore: new FileFcmStore(cfg.pushSession),
+    openudid: cfg.openudid, // undefined → the SDK's stable email-derived default (see config.mjs)
     pollMs: cfg.pollMs, // undefined → SDK default; changeable live via config.set
     // Event pre-warm is OFF by default (`[]` = no event opens P2P speculatively) so a battery camera's
     // radio isn't held open ~28s per doorbell/person/pet/package event. BRIDGE_PREWARM=1 → undefined,

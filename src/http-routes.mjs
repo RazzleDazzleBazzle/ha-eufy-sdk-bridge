@@ -5,9 +5,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createGo2rtcFrame } from "./go2rtc-frame.mjs";
+import { redactSecrets } from "./redact.mjs";
 
 function json(res, code, body) {
-  const s = JSON.stringify(body);
+  const s = redactSecrets(JSON.stringify(body));
   res.writeHead(code, { "content-type": "application/json", "content-length": Buffer.byteLength(s) });
   res.end(s);
 }
@@ -78,6 +79,13 @@ export function createHttpHandler(ctx) {
     );
   }
 
+  // An open that produced no video: count it, and drop the camera's stream client so the next attempt
+  // dials a fresh session rather than reusing one that may be dead.
+  function openFailed(sn) {
+    ctx.noteStreamFailure?.(sn);
+    ctx.dropStreamClient?.(sn);
+  }
+
   // Open (or join) the one P2P feed for `sn`, so a second simultaneous consumer (e.g. go2rtc's own
   // dashboard pull running alongside a separate direct puller, such as HomeKit's ffmpeg bypassing
   // go2rtc entirely) shares it instead of opening a competing P2P session against the same camera —
@@ -107,7 +115,10 @@ export function createHttpHandler(ctx) {
       // frame. This is the timestamp that actually matters for a "why does Home take 20s" investigation:
       // the first real Annex-B byte the P2P layer delivers, which is also the earliest moment go2rtc (and
       // everything downstream of it — HAFFmpeg, then Home) could possibly have anything to work with.
+      let gotVideo = false;
       feed.once("data", () => {
+        gotVideo = true;
+        ctx.noteStreamOpened?.(sn);
         ctx.eventLog(`/stream ${sn} → first video byte (${Date.now() - t0}ms)`);
         // Free side effect of a genuine live viewer: go2rtc is already decoding this same feed for
         // the live view itself, so grabbing a frame from it costs nothing extra — see go2rtc-frame.mjs.
@@ -116,13 +127,22 @@ export function createHttpHandler(ctx) {
       // The feed's own lifecycle → real teardown, attached once for as long as this feed object lives
       // (a reconnect within the grace period, or a second consumer joining it, reuses the SAME feed,
       // so this must not be re-attached each time — see attachConsumer's own comment).
-      feed.on("error", () => reallyDestroy(sn, feed));
+      feed.on("error", () => {
+        // openReadable() resolves before any frame exists, so a camera that never connects usually
+        // surfaces HERE, not as a rejected open. Our own teardown destroys the feed without an error, so
+        // a viewer leaving early is not counted as a camera failure.
+        if (!gotVideo) openFailed(sn);
+        reallyDestroy(sn, feed);
+      });
       feed.on("close", () => reallyDestroy(sn, feed));
       return feed;
     })();
     pendingOpens.set(sn, opening);
     try {
       return await opening;
+    } catch (e) {
+      if (!(e instanceof NoLiveVideoError)) openFailed(sn);
+      throw e;
     } finally {
       pendingOpens.delete(sn);
     }
@@ -348,6 +368,13 @@ export function createHttpHandler(ctx) {
       if (cfg.streamIdleMs && idleSuspended.has(sn) && !activeStreams.has(sn) && !pendingOpens.has(sn))
         return json(res, 503, {
           error: "stream idle-suspended — no recent detection, waiting for motion or a fresh viewer",
+        });
+      // Repeated failed opens: refuse without waking the camera. Same exemption as above — joining a feed
+      // that is already open or opening costs the camera nothing.
+      const backoff = ctx.streamBackoffMs?.(sn) ?? 0;
+      if (backoff > 0 && !activeStreams.has(sn) && !pendingOpens.has(sn))
+        return json(res, 503, {
+          error: `camera failed to connect repeatedly — retry in ${Math.ceil(backoff / 1000)}s`,
         });
       const t0 = Date.now();
       // The viewer can leave while openFeedFor is still mid-handshake — a real window, not a theoretical

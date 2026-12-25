@@ -39,6 +39,10 @@ export function createState() {
     lastPullAttempt: new Map(), // sn -> ms go2rtc last asked for /stream (even while suspended)
     rtspLastActive: new Map(), // sn -> ms of last detection/stream, for the battery rtspStream auto-off
 
+    // sn -> { until, streak } — consecutive failed /stream opens, so retries can't keep waking a camera
+    // that isn't connecting. See stream-idle.mjs.
+    streamBackoff: new Map(),
+
     // sn -> { feed, drain, timer } — a feed kept briefly open after its LAST consumer disconnected, so a
     // quick reconnect (e.g. a consumer that gives up and retries a few seconds later) reuses the
     // already-open P2P session instead of paying a fresh handshake. See http-routes.mjs.
