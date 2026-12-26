@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createGo2rtcFrame } from "./go2rtc-frame.mjs";
+import { endOfSequence, inspectUnit, instantEnabled, playLoop } from "./instant-picture.mjs";
 import { redactSecrets } from "./redact.mjs";
 
 function json(res, code, body) {
@@ -15,6 +16,12 @@ function json(res, code, body) {
 
 /** Marks the one "no live video on this device" case as a 404, not the generic 502 every other open failure gets. */
 class NoLiveVideoError extends Error {}
+
+// Someone joining a feed that is already flowing waits for its next keyframe, but never longer than this.
+const KEYFRAME_WAIT_MS = 6_000;
+// After a held picture, let its last frames clear go2rtc before taking a snapshot from the live view.
+const HELD_PICTURE_CLEAR_MS = 3_000;
+const STREAM_HEADERS = { "content-type": "video/H264", "cache-control": "no-cache" };
 
 export function createHttpHandler(ctx) {
   const { cfg, eufy, SCHEMA_VERSION, eventImageDir, streamClientFor } = ctx;
@@ -33,6 +40,10 @@ export function createHttpHandler(ctx) {
   // Shared with the periodic sweep (see snapshot-warmup.mjs) — a real, usage-driven live-pull failure
   // (or success) here counts toward the SAME streak the sweep's own attempts do. See live-pull-health.mjs.
   const { recordLiveAttempt } = ctx;
+  // feed -> { hasVideo, codec, sets, keyframe }: what has come through a feed so far. `keyframe` is the
+  // newest one, complete with its parameter sets (cameras often send those only once per stream).
+  const feedInfo = new WeakMap();
+  const heldPictureShown = new Set(); // sns shown a held picture since their last first-video-byte
 
   // Actually tear a feed down: stop the P2P pull for real and, if it had been reported as streaming,
   // broadcast the "off" edge. Idempotent — safe to call from either lifecycle path (a consumer that
@@ -44,6 +55,9 @@ export function createHttpHandler(ctx) {
     const entry = activeStreams.get(sn);
     activeStreams.delete(sn);
     feed.destroy();
+    const info = feedInfo.get(feed);
+    if (info?.keyframe) void ctx.saveHeldPicture?.(sn, info.keyframe, info.codec);
+    feedInfo.delete(feed); // this can run twice for one feed
     if (streaming.delete(sn)) ctx.broadcast({ event: "streamState", deviceSn: sn, active: false });
     // A feed that dies abnormally (P2P drop, warm-up timeout) rather than ending cleanly doesn't take
     // its piped responses down with it: pipe() only ends a destination on the SOURCE's clean 'end', so
@@ -62,6 +76,9 @@ export function createHttpHandler(ctx) {
   // sidesteps a second full handshake, landing well inside HA's 5s window instead of racing it again
   // from cold). Only called once `entry.consumers` is empty — see attachConsumer.
   function scheduleTeardown(sn, feed) {
+    // The feed died and took its consumers with it (see reallyDestroy), which is what brought us here. There
+    // is nothing to keep warm: a reconnect must open a new feed, not wait on this dead one.
+    if (feed.destroyed) return;
     activeStreams.delete(sn);
     if (!cfg.streamReconnectGraceMs) {
       reallyDestroy(sn, feed);
@@ -69,6 +86,7 @@ export function createHttpHandler(ctx) {
     }
     const drain = () => {};
     feed.on("data", drain);
+    feed.resume(); // unpipe() of the last consumer paused it, and a "data" listener alone does not undo that
     const timer = setTimeout(() => {
       const p = pendingTeardown.get(sn);
       if (p) reallyDestroy(sn, p.feed);
@@ -84,6 +102,14 @@ export function createHttpHandler(ctx) {
   function openFailed(sn) {
     ctx.noteStreamFailure?.(sn);
     ctx.dropStreamClient?.(sn);
+  }
+
+  function noteUnit(info, unit) {
+    const seen = inspectUnit(unit, info.codec);
+    info.codec = seen.codec;
+    if (seen.sets) info.sets = Buffer.from(seen.sets);
+    info.unitIsKey = seen.key;
+    if (seen.key) info.keyframe = seen.sets || !info.sets ? unit : Buffer.concat([info.sets, unit]);
   }
 
   // Open (or join) the one P2P feed for `sn`, so a second simultaneous consumer (e.g. go2rtc's own
@@ -115,14 +141,23 @@ export function createHttpHandler(ctx) {
       // frame. This is the timestamp that actually matters for a "why does Home take 20s" investigation:
       // the first real Annex-B byte the P2P layer delivers, which is also the earliest moment go2rtc (and
       // everything downstream of it — HAFFmpeg, then Home) could possibly have anything to work with.
-      let gotVideo = false;
+      const info = { hasVideo: false, codec: undefined, sets: undefined, keyframe: undefined };
+      feedInfo.set(feed, info);
+      if (instantEnabled(cfg, sn)) feed.on("data", (unit) => noteUnit(info, unit));
       feed.once("data", () => {
-        gotVideo = true;
+        info.hasVideo = true;
         ctx.noteStreamOpened?.(sn);
         ctx.eventLog(`/stream ${sn} → first video byte (${Date.now() - t0}ms)`);
         // Free side effect of a genuine live viewer: go2rtc is already decoding this same feed for
         // the live view itself, so grabbing a frame from it costs nothing extra — see go2rtc-frame.mjs.
-        void grabFrameToCache(sn, snapshotCache);
+        // After a held picture, wait: go2rtc may still be passing that on, and a snapshot must never be an
+        // old picture stamped as new. Skip it if the viewer has left by then, since go2rtc would have to
+        // open the camera again just for this.
+        if (!heldPictureShown.delete(sn)) void grabFrameToCache(sn, snapshotCache);
+        else
+          setTimeout(() => {
+            if (!feed.destroyed && activeStreams.get(sn)?.feed === feed) void grabFrameToCache(sn, snapshotCache);
+          }, HELD_PICTURE_CLEAR_MS).unref();
       });
       // The feed's own lifecycle → real teardown, attached once for as long as this feed object lives
       // (a reconnect within the grace period, or a second consumer joining it, reuses the SAME feed,
@@ -131,7 +166,7 @@ export function createHttpHandler(ctx) {
         // openReadable() resolves before any frame exists, so a camera that never connects usually
         // surfaces HERE, not as a rejected open. Our own teardown destroys the feed without an error, so
         // a viewer leaving early is not counted as a camera failure.
-        if (!gotVideo) openFailed(sn);
+        if (!info.hasVideo) openFailed(sn);
         reallyDestroy(sn, feed);
       });
       feed.on("close", () => reallyDestroy(sn, feed));
@@ -153,7 +188,9 @@ export function createHttpHandler(ctx) {
   // several destinations, so joining an already-piping feed is just another `.pipe()` call — each
   // consumer's own `close` only unpipes ITSELF and leaves the others (and the feed) alone; the feed is
   // only scheduled for teardown once the LAST consumer has left.
-  function attachConsumer(sn, feed, req, res) {
+  //
+  // `held` is the picture already playing to this consumer while the camera woke ({ codec, stop }), if any.
+  function attachConsumer(sn, feed, req, res, held) {
     let entry = activeStreams.get(sn);
     if (!entry) {
       entry = { feed, startedAt: Date.now(), consumers: new Set() };
@@ -163,13 +200,68 @@ export function createHttpHandler(ctx) {
     if (!streaming.has(sn)) ctx.broadcast({ event: "streamState", deviceSn: sn, active: true });
     streaming.add(sn);
     rtspLastActive.set(sn, Date.now()); // a live stream counts as activity for the rtspStream auto-off
-    res.writeHead(200, { "content-type": "video/H264", "cache-control": "no-cache" });
-    feed.pipe(res);
+    if (!held) res.writeHead(200, STREAM_HEADERS);
+    const cancelWait = instantEnabled(cfg, sn) ? pipeFromKeyframe(sn, feed, res, held) : void feed.pipe(res);
     req.on("close", () => {
+      cancelWait?.();
       feed.unpipe(res);
       entry.consumers.delete(res);
       if (entry.consumers.size === 0) scheduleTeardown(sn, feed);
+      else feed.resume(); // unpipe() pauses a feed whose remaining consumers are still waiting for a keyframe
     });
+  }
+
+  // Pipe the feed into `res` starting at a keyframe, because an instant camera's ffmpeg only probes the first
+  // few KB (see go2rtc-config.mjs). Until one arrives the consumer sees the held picture or, when joining a
+  // feed that is already live, that feed's own newest keyframe. Returns a function that cancels the wait.
+  function pipeFromKeyframe(sn, feed, res, held) {
+    const info = feedInfo.get(feed);
+    const joinedAt = info.hasVideo ? Date.now() : 0; // a fresh feed always opens on a keyframe
+    let stopPicture = held?.stop;
+    if (joinedAt && info.keyframe) {
+      stopPicture?.();
+      stopPicture = playLoop(res, [Buffer.concat([info.keyframe, endOfSequence(info.codec)])], { fps: cfg.streamFps });
+    }
+    const onUnit = (unit) => {
+      if (joinedAt && !info.unitIsKey && Date.now() - joinedAt < KEYFRAME_WAIT_MS) return;
+      cancel();
+      if (held && info.codec && info.codec !== held.codec) {
+        // The camera's video format was changed since the picture was saved. ffmpeg is already committed to
+        // the old one, so end this connection; the retry starts clean.
+        ctx.eventLog(`/stream ${sn} → camera now sends ${info.codec}, dropping its saved ${held.codec} picture`);
+        void ctx.forgetHeldPicture?.(sn);
+        res.destroy();
+        return;
+      }
+      if (held) ctx.eventLog(`/stream ${sn} → live video took over from the held picture`);
+      // pipe() only sees units after this one. Lead with the assembled keyframe: it has its parameter sets.
+      if (held) res.write(endOfSequence(info.codec));
+      res.write(info.unitIsKey ? info.keyframe : unit);
+      feed.pipe(res);
+    };
+    const cancel = () => {
+      stopPicture?.();
+      feed.removeListener("data", onUnit);
+    };
+    feed.on("data", onUnit);
+    feed.resume();
+    return cancel;
+  }
+
+  // Start showing a sleeping camera's last picture, dimmed.
+  function startHeldPicture(sn, res, clip) {
+    res.writeHead(200, STREAM_HEADERS);
+    heldPictureShown.add(sn);
+    ctx.eventLog(`/stream ${sn} → showing the last picture (dimmed) until live video arrives`);
+    const stop = playLoop(res, clip.units, {
+      fps: cfg.streamFps,
+      maxMs: cfg.streamInstantMaxMs,
+      onExpire: () => {
+        ctx.eventLog(`/stream ${sn} → no live video after ${cfg.streamInstantMaxMs}ms, dropping the held picture`);
+        res.destroy();
+      },
+    });
+    return { codec: clip.codec, stop };
   }
 
   return async function handleHttp(req, res) {
@@ -347,6 +439,23 @@ export function createHttpHandler(ctx) {
     if (kind === "stream" && sn) {
       if (cfg.streamIdleMs) lastPullAttempt.set(sn, Date.now()); // consumer is asking (watched vs. gone)
 
+      // The viewer can leave while openFeedFor is still mid-handshake — a real window, not a theoretical
+      // one: a cold P2P start commonly takes 10-25s (see cfg.streamReconnectGraceMs's own comment), well
+      // past HA's RTSP client's hard-coded 5s read timeout, so its first attempt routinely gives up and
+      // retries before this resolves. Watched from here (not inside attachConsumer) because req's own
+      // "close" only fires ONCE — attaching the listener after the fact, as attachConsumer normally does,
+      // would silently miss an event that already happened, registering a consumer that is already gone
+      // and will never be noticed leaving: a phantom hold on the feed with no reconnect to end it.
+      let clientGone = false;
+      const onClientGone = () => (clientGone = true);
+      req.once("close", onClientGone);
+
+      // Read the held picture before looking at any stream state, so nothing below can change underneath us.
+      const clip = ctx.loadHeldPicture ? await ctx.loadHeldPicture(sn) : undefined;
+      if (clientGone) return;
+      // Only for a camera with no live video yet; joining a live feed gets live video.
+      const hold = (feed) => (clip && !feedInfo.get(feed)?.hasVideo ? startHeldPicture(sn, res, clip) : undefined);
+
       // A feed kept warm from a just-departed consumer — reuse it outright, skipping straight past the
       // idle-suspend check and a fresh P2P handshake entirely. This is the whole point of the grace
       // period: a quick reconnect (e.g. Home Assistant's own RTSP client retrying ~10s after its
@@ -357,7 +466,8 @@ export function createHttpHandler(ctx) {
         pendingTeardown.delete(sn);
         pending.feed.removeListener("data", pending.drain);
         ctx.eventLog(`/stream ${sn} → reconnect reused warm P2P feed`);
-        attachConsumer(sn, pending.feed, req, res);
+        req.removeListener("close", onClientGone);
+        attachConsumer(sn, pending.feed, req, res, hold(pending.feed));
         return;
       }
 
@@ -377,16 +487,7 @@ export function createHttpHandler(ctx) {
           error: `camera failed to connect repeatedly — retry in ${Math.ceil(backoff / 1000)}s`,
         });
       const t0 = Date.now();
-      // The viewer can leave while openFeedFor is still mid-handshake — a real window, not a theoretical
-      // one: a cold P2P start commonly takes 10-25s (see cfg.streamReconnectGraceMs's own comment), well
-      // past HA's RTSP client's hard-coded 5s read timeout, so its first attempt routinely gives up and
-      // retries before this resolves. Watched from here (not inside attachConsumer) because req's own
-      // "close" only fires ONCE — attaching the listener after the fact, as attachConsumer normally does,
-      // would silently miss an event that already happened, registering a consumer that is already gone
-      // and will never be noticed leaving: a phantom hold on the feed with no reconnect to end it.
-      let clientGone = false;
-      const onClientGone = () => (clientGone = true);
-      req.once("close", onClientGone);
+      const held = hold(activeStreams.get(sn)?.feed);
       try {
         const feed = await openFeedFor(sn);
         req.removeListener("close", onClientGone);
@@ -399,10 +500,16 @@ export function createHttpHandler(ctx) {
           if (!entry || entry.consumers.size === 0) scheduleTeardown(sn, feed);
           return;
         }
-        attachConsumer(sn, feed, req, res);
+        attachConsumer(sn, feed, req, res, held);
         return;
       } catch (e) {
         req.removeListener("close", onClientGone);
+        if (held) {
+          // The 200 is already sent, so ending the connection is the only way left to report the failure.
+          held.stop();
+          ctx.eventLog(`/stream ${sn} → FAILED behind the held picture (${Date.now() - t0}ms): ${e?.message ?? e}`);
+          return void res.destroy();
+        }
         if (e instanceof NoLiveVideoError) return json(res, 404, { error: e.message });
         ctx.eventLog(`/stream ${sn} → 502 FAILED (${Date.now() - t0}ms): ${e?.message ?? e}`);
         return json(res, 502, { error: String(e?.message ?? e) });

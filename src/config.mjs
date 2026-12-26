@@ -102,6 +102,14 @@ export function loadConfig(env = process.env) {
     // cold start is routine on a battery camera and HA's own retry usually succeeds. Cleared by the first
     // video byte or a detection. Default 30s; 0 disables.
     streamFailBackoffMs: env.STREAM_FAIL_BACKOFF_MS != null ? Number(env.STREAM_FAIL_BACKOFF_MS) : 30_000,
+    // Instant live view (see instant-picture.mjs): show a camera's last picture, dimmed, until its live
+    // video arrives, instead of leaving the viewer to time out while a battery camera wakes. On by default;
+    // STREAM_INSTANT=0 turns it off everywhere, STREAM_INSTANT_OFF_DEVICES for the listed serials only.
+    streamInstant: env.STREAM_INSTANT == null || env.STREAM_INSTANT === "" ? true : truthy(env.STREAM_INSTANT),
+    streamInstantOffDevices: snList(env.STREAM_INSTANT_OFF_DEVICES),
+    // The longest a held picture may stay up before the connection is dropped: a camera that never wakes
+    // must end in an error, not an old picture that never changes. Default 45s; 0 removes the limit.
+    streamInstantMaxMs: env.STREAM_INSTANT_MAX_MS ? Number(env.STREAM_INSTANT_MAX_MS) : 45_000,
     // Event pre-warm: the SDK can speculatively open a camera's P2P session on a high-intent event
     // (doorbell/person/pet/package) so a following live view starts instantly. OFF by default here — it
     // holds a battery camera's radio open for ~28s per event. Set BRIDGE_PREWARM=1 to enable the SDK's

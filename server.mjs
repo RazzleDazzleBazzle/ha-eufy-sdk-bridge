@@ -21,6 +21,7 @@ import { createDeviceView } from "./src/device-view.mjs";
 import { createWarmup } from "./src/warmup.mjs";
 import { createLivePullHealth } from "./src/live-pull-health.mjs";
 import { createSnapshotWarmup } from "./src/snapshot-warmup.mjs";
+import { createInstantPicture } from "./src/instant-picture.mjs";
 import { createStreamIdle } from "./src/stream-idle.mjs";
 import { createWatchdog } from "./src/watchdog.mjs";
 import { createAuth } from "./src/auth.mjs";
@@ -65,6 +66,7 @@ Object.assign(
   createWarmup(ctx),
   createSnapshotWarmup(ctx),
   createStreamIdle(ctx),
+  createInstantPicture(ctx),
   createWatchdog(ctx),
   createAuth(ctx),
   createBoot(ctx),

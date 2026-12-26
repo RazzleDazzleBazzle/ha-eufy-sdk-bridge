@@ -41,6 +41,7 @@
 // The file contains real serials, so it is gitignored and generated at startup.
 import { writeFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
+import { instantEnabled } from "./src/instant-picture.mjs";
 
 // A device that carries live video: a describeDevice() summary with a `stream` path (capabilities
 // include camera/video). This matches what HA turns into a camera entity — using deviceClass here
@@ -52,6 +53,11 @@ const isCamera = (d) => Boolean(d.stream);
 // (which DOES contain spaces) only ever has to satisfy go2rtc's boot-time YAML loader, never its
 // space-rejecting runtime API validation.
 const INPUT_TEMPLATE_NAME = "bridge_input";
+
+// The input template for cameras with instant live view (src/instant-picture.mjs). ffmpeg's default probing
+// reads several seconds of a raw feed before it outputs anything, which on its own uses up HA's 5s limit.
+// The bridge starts every such connection with a complete keyframe, so a minimal probe is enough.
+const INSTANT_TEMPLATE_NAME = "bridge_instant";
 
 /**
  * The exact `ffmpeg:...#video=h264#input=bridge_input` source string go2rtc uses for one camera's
@@ -69,7 +75,7 @@ const INPUT_TEMPLATE_NAME = "bridge_input";
 export function go2rtcSourceUrl(cfg, sn) {
   const src = `http://${cfg.selfHost}:${cfg.port}/stream/${sn}`;
   const video = cfg.go2rtcCopyAsyncDevices?.has(sn) ? "copy#async" : "h264";
-  return `ffmpeg:${src}#video=${video}#input=${INPUT_TEMPLATE_NAME}`;
+  return `ffmpeg:${src}#video=${video}#input=${instantEnabled(cfg, sn) ? INSTANT_TEMPLATE_NAME : INPUT_TEMPLATE_NAME}`;
 }
 
 export async function writeGo2rtcConfig(cfg, devices) {
@@ -89,6 +95,7 @@ export async function writeGo2rtcConfig(cfg, devices) {
     // validation, only its (unchecked) YAML config loader.
     "ffmpeg:",
     `  ${INPUT_TEMPLATE_NAME}: "-r ${fps} -i {input}"`,
+    `  ${INSTANT_TEMPLATE_NAME}: "-analyzeduration 0 -probesize 32768 -r ${fps} -i {input}"`,
     // go2rtc's ffmpeg module defaults its OWN subprocess to `-v error`, which swallows exactly the
     // warnings (e.g. "Timestamps are unset in a packet") that would explain a stream failing on real
     // camera footage the way it didn't on the synthetic feed this was verified against locally.
