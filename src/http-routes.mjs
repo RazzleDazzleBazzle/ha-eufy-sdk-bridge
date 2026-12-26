@@ -17,8 +17,9 @@ function json(res, code, body) {
 /** Marks the one "no live video on this device" case as a 404, not the generic 502 every other open failure gets. */
 class NoLiveVideoError extends Error {}
 
-// Someone joining a feed that is already flowing waits for its next keyframe, but never longer than this.
-const KEYFRAME_WAIT_MS = 6_000;
+// A viewer waits for a keyframe, but once video is flowing never longer than this. Measured on a T8160: one
+// every 2s, with some missing, so gaps of 6s are ordinary.
+const KEYFRAME_WAIT_MS = 15_000;
 // After a held picture, let its last frames clear go2rtc before taking a snapshot from the live view.
 const HELD_PICTURE_CLEAR_MS = 3_000;
 const STREAM_HEADERS = { "content-type": "video/H264", "cache-control": "no-cache" };
@@ -143,11 +144,20 @@ export function createHttpHandler(ctx) {
       // everything downstream of it — HAFFmpeg, then Home) could possibly have anything to work with.
       const info = { hasVideo: false, codec: undefined, sets: undefined, keyframe: undefined };
       feedInfo.set(feed, info);
-      if (instantEnabled(cfg, sn)) feed.on("data", (unit) => noteUnit(info, unit));
+      if (instantEnabled(cfg, sn))
+        feed.on("data", (unit) => {
+          const hadKeyframe = Boolean(info.keyframe);
+          noteUnit(info, unit);
+          if (!hadKeyframe && info.keyframe) onFirstKeyframe();
+        });
       feed.once("data", () => {
         info.hasVideo = true;
         ctx.noteStreamOpened?.(sn);
         ctx.eventLog(`/stream ${sn} → first video byte (${Date.now() - t0}ms)`);
+        if (!instantEnabled(cfg, sn)) void grabFrameToCache(sn, snapshotCache);
+      });
+      // An instant camera has nothing to show before its first keyframe, so its snapshot waits for that.
+      const onFirstKeyframe = () => {
         // Free side effect of a genuine live viewer: go2rtc is already decoding this same feed for
         // the live view itself, so grabbing a frame from it costs nothing extra — see go2rtc-frame.mjs.
         // After a held picture, wait: go2rtc may still be passing that on, and a snapshot must never be an
@@ -158,7 +168,7 @@ export function createHttpHandler(ctx) {
           setTimeout(() => {
             if (!feed.destroyed && activeStreams.get(sn)?.feed === feed) void grabFrameToCache(sn, snapshotCache);
           }, HELD_PICTURE_CLEAR_MS).unref();
-      });
+      };
       // The feed's own lifecycle → real teardown, attached once for as long as this feed object lives
       // (a reconnect within the grace period, or a second consumer joining it, reuses the SAME feed,
       // so this must not be re-attached each time — see attachConsumer's own comment).
@@ -216,14 +226,17 @@ export function createHttpHandler(ctx) {
   // feed that is already live, that feed's own newest keyframe. Returns a function that cancels the wait.
   function pipeFromKeyframe(sn, feed, res, held) {
     const info = feedInfo.get(feed);
-    const joinedAt = info.hasVideo ? Date.now() : 0; // a fresh feed always opens on a keyframe
+    let waitingSince = info.hasVideo ? Date.now() : 0; // 0 = no video yet
     let stopPicture = held?.stop;
-    if (joinedAt && info.keyframe) {
+    if (info.keyframe) {
       stopPicture?.();
       stopPicture = playLoop(res, [Buffer.concat([info.keyframe, endOfSequence(info.codec)])], { fps: cfg.streamFps });
     }
     const onUnit = (unit) => {
-      if (joinedAt && !info.unitIsKey && Date.now() - joinedAt < KEYFRAME_WAIT_MS) return;
+      // Even a fresh feed can open mid-way between keyframes: the SDK passes on whatever the camera sends
+      // first. Those frames cannot be decoded, and ffmpeg's short probe gives up on them.
+      waitingSince ||= Date.now();
+      if (!info.unitIsKey && Date.now() - waitingSince < KEYFRAME_WAIT_MS) return;
       cancel();
       if (held && info.codec && info.codec !== held.codec) {
         // The camera's video format was changed since the picture was saved. ffmpeg is already committed to
@@ -453,8 +466,8 @@ export function createHttpHandler(ctx) {
       // Read the held picture before looking at any stream state, so nothing below can change underneath us.
       const clip = ctx.loadHeldPicture ? await ctx.loadHeldPicture(sn) : undefined;
       if (clientGone) return;
-      // Only for a camera with no live video yet; joining a live feed gets live video.
-      const hold = (feed) => (clip && !feedInfo.get(feed)?.hasVideo ? startHeldPicture(sn, res, clip) : undefined);
+      // Only for a camera with no live picture yet; joining a live feed gets live video.
+      const hold = (feed) => (clip && !feedInfo.get(feed)?.keyframe ? startHeldPicture(sn, res, clip) : undefined);
 
       // A feed kept warm from a just-departed consumer — reuse it outright, skipping straight past the
       // idle-suspend check and a fresh P2P handshake entirely. This is the whole point of the grace

@@ -14,6 +14,9 @@ import { loadConfig } from "../src/config.mjs";
 import { createState } from "../src/state.mjs";
 import { createHttpHandler } from "../src/http-routes.mjs";
 
+// A minimal H.264 keyframe: SPS, PPS, IDR slice.
+const KEYFRAME = Buffer.from([0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 1, 0, 0, 0, 1, 0x65, 1]);
+
 let openReadableCalls = 0;
 let lastFeed;
 
@@ -138,7 +141,7 @@ test("a camera with no live video is a 404, not a 502", async () => {
   assert.equal(status, 404);
 });
 
-test("the first real video byte piggybacks a snapshot-cache refresh from go2rtc's own frame.jpeg", async () => {
+test("the first real picture piggybacks a snapshot-cache refresh from go2rtc's own frame.jpeg", async () => {
   const frameCalls = [];
   const ctx = buildCtx();
   ctx.fetchImpl = async (url) => {
@@ -149,7 +152,7 @@ test("the first real video byte piggybacks a snapshot-cache refresh from go2rtc'
 
   const { done } = await get(handler, "CAM1");
   await done;
-  lastFeed.emit("data", Buffer.from("h264-bytes"));
+  lastFeed.emit("data", KEYFRAME);
   await new Promise((r) => setImmediate(r)); // let the fire-and-forget grab run
 
   assert.equal(frameCalls.length, 1);
@@ -266,8 +269,8 @@ test("a second data event on the same feed does not re-trigger the snapshot grab
 
   const { done } = await get(handler, "CAM1");
   await done;
-  lastFeed.emit("data", Buffer.from("h264-bytes-1"));
-  lastFeed.emit("data", Buffer.from("h264-bytes-2"));
+  lastFeed.emit("data", KEYFRAME);
+  lastFeed.emit("data", KEYFRAME);
   await new Promise((r) => setImmediate(r));
 
   assert.equal(frameCalls.length, 1, "feed.once — only the first data event of this feed's lifetime grabs a frame");

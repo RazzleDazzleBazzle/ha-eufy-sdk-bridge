@@ -275,3 +275,20 @@ test("a retry after the camera connection died opens a new one instead of reusin
   s.feeds[1].write(LIVE_KEY);
   await until(() => again.has("LIVE"), "live video");
 });
+
+test("frames sent before the first keyframe are not passed on, with or without a held picture", async (t) => {
+  for (const held of [HELD, null]) {
+    const s = await setup(t, { held });
+    const v = s.view();
+    await until(() => s.feeds.length === 1, "the open");
+    s.feeds[0].write(H264.delta("orphan1"));
+    s.feeds[0].write(H264.delta("orphan2"));
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(s.frameGrabs, 0, "no snapshot before there is a live picture");
+    s.feeds[0].write(LIVE_KEY);
+    s.feeds[0].write(H264.delta("next"));
+    await until(() => v.has("next"), "live video");
+    assert.equal(v.has("orphan"), false, "undecodable frames reached the viewer");
+    if (!held) assert.ok(v.data.equals(Buffer.concat([LIVE_KEY, H264.delta("next")])), "starts at the keyframe");
+  }
+});
